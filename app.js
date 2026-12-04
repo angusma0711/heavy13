@@ -1,0 +1,197 @@
+import { rules } from './rules.js';
+import { connectPeer, disconnectPeer, peerRequest, peerStatus } from './peer.js';
+
+const app = document.querySelector('#app');
+const status = document.querySelector('#connection');
+const notice = document.querySelector('#notice');
+const board = document.body.dataset.screen === 'board' || location.pathname.endsWith('/board');
+document.body.classList.toggle('board',board);
+const colorNames = {red:'紅色',green:'綠色',blue:'藍色',wild:'彩虹'};
+const phases = {submit:'秘密提交',revealed:'選擇已公開',place:'依序放置',summary:'回合結算',finished:'遊戲結束'};
+const phaseHelp = {submit:'先小組討論，再由代表向導師小聲提交重量和籌碼。',revealed:'按隊列準備放置。彩虹組在實際放置時才選平台。',place:'觀察平台重量，輪到的小組可口頭指示導師。',summary:'檢查本輪罰分和剩餘資源，準備下一回合。',finished:'累積罰分最少的小組勝出。'};
+const levels = {junior:'P1–3 初階版',senior:'P4–6 高階版'};
+const levelTips = {junior:'共 7 回合。輪到便放置，彩虹可選任一平台。',senior:'可選 7 或 14 回合。每組每 7 回合可延後兩次。'};
+const escape = value => String(value).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const params = new URLSearchParams(location.search);
+const hosted = location.hostname.endsWith('.github.io') || params.get('transport') === 'peer';
+const saveKey=hosted?'sample-lab-pages':'sample-lab';
+let saved;
+try { saved = JSON.parse(localStorage.getItem(saveKey) || 'null'); } catch {}
+let id = board ? params.get('game') : saved?.id;
+let key = board ? null : saved?.key;
+let state, revision = -1, busy = false, selected = 0, pairingUrl, timer;
+function notify(message) {
+  notice.textContent = message;
+  clearTimeout(timer);
+  timer = setTimeout(()=>{notice.textContent='';},4200);
+}
+async function request(path, options = {}) {
+  if (hosted) return peerRequest(path,options,board);
+  const response = await fetch('./api/'+path,{method:options.method ?? 'GET',
+    headers:{...(key ? {Authorization:'Bearer '+key}:{}),...(options.data ? {'Content-Type':'application/json'}:{})},
+    body:options.data ? JSON.stringify(options.data) : undefined});
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error);
+  return data;
+}
+function accept(data) {
+  if (data.revision <= revision) return;
+  revision = data.revision;
+  state = data.state;
+  if (state.submitted[selected]) {
+    const pending = state.submitted.indexOf(false);
+    if (pending >= 0) selected = pending;
+  }
+  render();
+}
+function setup() {
+  status.textContent = '導師控制台';
+  app.innerHTML = '<section class="setup"><div><p class="eyebrow">P1–P6 小組策略遊戲</p><h1>限重 13<br>樣本隔離室</h1><p class="sub">三個平台，一個安全上限。小組秘密分配樣本，推算其他組的選擇。</p>'+rules('senior')+'</div><form class="panel" id="setup"><h2>開新一局</h2><label>年級版本<select name="level"><option value="junior">P1–3 初階版</option><option value="senior" selected>P4–6 高階版</option></select></label><p class="hint" id="level-tip"></p><label>小組數<select name="count"><option>2</option><option selected>3</option><option>4</option></select></label><label>回合數<select name="total"><option value="7">7 回合</option><option value="14">14 回合</option></select></label><div id="names"></div><button class="primary">建立遊戲</button></form></section>';
+  const form = document.querySelector('#setup');
+  const names = document.querySelector('#names');
+  const updateNames = () => {
+    const previous = [...names.querySelectorAll('input')].map(input=>input.value);
+    names.innerHTML = Array.from({length:+form.elements.count.value},(_,i)=>'<label>第 '+(i+1)+' 組<input name="team" maxlength="20" required value="'+escape(previous[i] ?? '第 '+(i+1)+' 組')+'"></label>').join('');
+  };
+  const updateLevel = () => {
+    const level = form.elements.level.value;
+    const junior = level === 'junior';
+    const total = form.elements.total;
+    if (junior) total.value = '7';
+    total.querySelector('[value="14"]').disabled = junior;
+    document.querySelector('#level-tip').textContent = levelTips[level];
+    document.querySelector('.setup .rules').outerHTML = rules(level);
+  };
+  updateNames();
+  updateLevel();
+  form.elements.level.onchange = updateLevel;
+  form.elements.count.onchange = updateNames;
+  form.onsubmit = async e => {
+    e.preventDefault();
+    if (busy) return;
+    busy = true;
+    form.querySelector('button').disabled = true;
+    try {
+      const data = await request('games',{method:'POST',data:{names:new FormData(form).getAll('team'),total:+form.elements.total.value,level:form.elements.level.value}});
+      id=data.id; key=data.key; revision=-1;
+      try { localStorage.setItem(saveKey, JSON.stringify({id,key})); } catch {}
+      await setPairing();
+      status.textContent = '導師控制台';
+      accept(data);
+    } catch(err) { notify(err.message); }
+    finally { busy=false; form.querySelector('button').disabled=false; }
+  };
+}
+const teamName = i => escape(state.teams[i].name);
+const button = (action,label,primary=false,disabled=false) =>
+  '<button type="button" data-action="'+action+'" class="'+(primary?'primary':'')+'" '+(disabled?'disabled':'')+'>'+label+'</button>';
+function platforms() {
+  return '<section class="platforms" aria-label="平台">'+Object.entries(state.platforms).map(([color,stones])=>{
+    const total = stones.reduce((a,b)=>a+b,0);
+    return '<article class="platform '+color+'"><h2>'+colorNames[color]+'平台</h2><div class="weight">'+total+' <small>/ 13</small></div><div class="meter"><span style="width:'+(total/13*100)+'%"></span></div><div class="stones" aria-label="樣本重量">'+(stones.length?stones.map(n=>'<span class="stone">'+n+'</span>').join(''):'<span class="hint">空置</span>')+'</div></article>';
+  }).join('')+'</section>';
+}
+function teams() {
+  return '<section class="teams" aria-label="小組">'+state.teams.map((t,i)=>{
+    const c = state.choices[i];
+    return '<article class="team'+(state.phase==='place'&&state.queue[0]===i?' active':'')+'"><h3>'+teamName(i)+'</h3><p class="penalty">'+t.points+' 罰分</p>'+
+    (state.priority===i?'<span class="badge live">同重量優先</span>':'')+'<p>數字牌 '+(t.cards.join(' · ')||'—')+'</p><p>籌碼 '+Object.entries(t.chips).map(([c,n])=>colorNames[c]+' '+n).join('　')+'</p>'+
+    (state.phase==='submit' ? '<p class="hint">'+(state.submitted[i]?'已提交':'待提交')+'</p>' : '')+
+    (c?'<p>選擇 '+c.weight+' · '+colorNames[c.chip]+'</p>':'')+'</article>';
+  }).join('')+'</section>';
+}
+function eventLine(e) {
+  if (e.type==='delay') return teamName(e.team)+' 延後放置';
+  return teamName(e.team)+' · '+colorNames[e.color]+'平台 +'+e.weight+
+    (e.overload ? ' → '+e.attempt+'，超載！移走 '+e.penalty+' 顆舊石頭，罰 '+e.penalty+' 分。留下新石頭（重量 '+e.result+'）。' : ' → '+e.result);
+}
+function gameStatus() {
+  const last = state.events.at(-1);
+  return (state.rankings.length ? '<section class="panel"><h2>最終排名</h2><ul>'+state.rankings.map(r=>'<li>第 '+r.rank+' 名 · '+teamName(r.team)+' · '+state.teams[r.team].points+' 罰分</li>').join('')+'</ul></section>' : '')+
+    (state.queue.length ? '<section class="panel"><h2>放置順序</h2><div class="queue">'+state.queue.map((i,j)=>'<span class="badge '+(j===0?'live':'')+'">'+(j+1)+' · '+teamName(i)+'</span>').join('')+'</div></section>' : '')+
+    (last ? '<section class="panel '+(last.overload?'alert':'')+'"><h2>最新動態</h2><p>'+eventLine(last)+'</p>'+(state.events.length>1?'<details><summary>本輪紀錄</summary><ul>'+state.events.map(e=>'<li>'+eventLine(e)+'</li>').join('')+'</ul></details>':'')+'</section>':'');
+}
+function submission() {
+  const team = state.teams[selected], choice = state.choices[selected];
+  return '<form id="entry" class="entry"><label class="wide">提交小組<select id="team">'+state.teams.map((_,i)=>'<option value="'+i+'" '+(selected===i?'selected':'')+'>'+teamName(i)+(state.submitted[i]?'（已提交）':'')+'</option>').join('')+'</select></label>'+
+    '<label>重量<select name="weight" required><option value="">選擇數字</option>'+[0,1,2,3,4,5,6].map(w=>'<option '+(!team.cards.includes(w)?'disabled':'')+' '+(choice?.weight===w?'selected':'')+'>'+w+'</option>').join('')+'</select></label>'+
+    '<label>籌碼<select name="chip" required><option value="">選擇籌碼</option>'+Object.entries(team.chips).map(([c,n])=>'<option value="'+c+'" '+(!n?'disabled':'')+' '+(choice?.chip===c?'selected':'')+'>'+colorNames[c]+'（'+n+'）</option>').join('')+'</select></label>'+
+    '<div class="row wide"><button>'+ (choice?'更新提交':'確認提交')+'</button>'+(choice?button('clear','清除提交'):'')+'</div></form>'+
+    '<div class="actions">'+button('reveal','公開所有選擇',true,!state.submitted.every(Boolean))+'</div>';
+}
+function controls() {
+  let content = '';
+  if (state.phase==='submit') content=submission();
+  if (state.phase==='revealed') content=button('start','開始放置',true);
+  if (state.phase==='place') {
+    const i=state.queue[0], c=state.choices[i];
+    const place = c.chip==='wild' ? Object.keys(state.platforms).map(color=>button('place:'+color,'放到'+colorNames[color]+'平台',true)).join('') :
+      button('place','放到'+colorNames[c.chip]+'平台',true);
+    content='<p>'+teamName(i)+' · 重量 '+c.weight+'</p><div class="actions">'+place+
+      (state.level==='senior'?button('delay','延後放置（剩 '+state.delayRemaining[i]+' 次）',false,state.queue.length<2||state.delayed.includes(i)||!state.delayRemaining[i]):'')+'</div>';
+  }
+  if (state.phase==='summary') content=button('next','下一回合',true);
+  return '<div class="controls"><section class="panel"><h2>導師操作</h2>'+content+
+    '<div class="actions">'+button('undo','撤銷上一步',false,state.phase==='revealed')+button('restart','開新一局')+'</div></section>'+
+    '<section class="panel"><h2>E-board 投影</h2><p class="hint">在獨立頁面查看二維碼、展示網址及開啟投影。</p><a class="as-button primary" href="'+escape(pairingUrl)+'" target="_blank" rel="noopener">開啟投影設定</a></section></div>';
+}
+function render() {
+  app.innerHTML='<section class="hero"><div><p class="eyebrow">'+(board?'課室 E-board':'導師控制台')+' · '+levels[state.level]+'</p><h1>'+phases[state.phase]+'</h1><p class="sub">'+phaseHelp[state.phase]+'</p></div><span class="counter">第 '+state.round+' / '+state.total+' 回合</span></section>'+
+    platforms()+teams()+(board?'':controls())+gameStatus()+rules(state.level)+
+    (!board&&state.history.length?'<details class="rules"><summary>已完成回合</summary>'+state.history.map(r=>'<details><summary>第 '+r.round+' 回合</summary><ul>'+r.events.map(e=>'<li>'+eventLine(e)+'</li>').join('')+'</ul></details>').join('')+'</details>':'');
+  const entry = document.querySelector('#entry');
+  if (entry) {
+    entry.querySelector('#team').onchange = e => {selected=+e.target.value;render();};
+    entry.onsubmit = e => {e.preventDefault();const data = new FormData(entry);send({type:'submit',team:selected,weight:+data.get('weight'),chip:data.get('chip')});};
+  }
+}
+app.addEventListener('click',e=>{
+  const action=e.target.closest('button')?.dataset.action;
+  if (!action) return;
+  if (action==='restart') {
+    if (busy || !confirm('離開目前遊戲並返回開局設定？')) return;
+    if (hosted) disconnectPeer();
+    id=null;key=null;state=null;selected=0;
+    try { localStorage.removeItem(saveKey); } catch {}
+    setup();
+    return;
+  }
+  const [type,color]=action.split(':');
+  send({type,color,team:selected});
+});
+async function send(action) {
+  if (busy) return;
+  busy = true;
+  try { accept(await request('games/'+id,{method:'POST',data:{...action,revision}})); }
+  catch(err) { notify(err.message); }
+  finally { busy=false; }
+}
+function setPairing() {
+  const url=new URL('./deploy.html',location.href);
+  url.searchParams.set('game',id);
+  if (params.get('transport')==='peer') url.searchParams.set('transport','peer');
+  pairingUrl=url.href;
+}
+async function poll() {
+  const active = id;
+  if (active && !busy) {
+    try {
+      const data = await request('games/'+active);
+      if (id===active && !busy) {
+        accept(data);
+        status.textContent=hosted ? peerStatus : board?'展示已連線':'導師控制台';
+      }
+    } catch(err) {
+      if (id===active) {
+        status.textContent=hosted ? peerStatus : '連線中斷 · 自動重試';
+        if (!state) app.innerHTML='<section class="panel"><h2>暫時無法加入</h2><p>'+escape(err.message)+'</p>'+(board?'':'<button data-action="restart">回到開局設定</button>')+'</section>';
+      }
+    }
+  }
+  setTimeout(poll,750);
+}
+if (board && !id) app.innerHTML='<section class="panel"><h1>等候連線</h1><p>請從導師畫面開啟本局的展示連結。</p></section>'+rules('junior');
+if (!board && !id) setup();
+if (!board && id) setPairing();
+if (hosted && /^[a-f0-9]{16}$/.test(id ?? '')) connectPeer(id,board);
+poll();
