@@ -1,4 +1,3 @@
-import { rules } from './rules.js';
 import { connectPeer, disconnectPeer, peerRequest, peerStatus } from './peer.js';
 
 const app = document.querySelector('#app');
@@ -19,6 +18,9 @@ let saved;
 try { saved = JSON.parse(localStorage.getItem(saveKey) || 'null'); } catch {}
 let id = board ? params.get('game') : saved?.id;
 let key = board ? null : saved?.key;
+let pane = board ? 'teams' : 'control', teamPage = 0, historyRound = 0;
+const rulesLink = document.querySelector('#rules-link');
+function updateGuide(level) { rulesLink.href='./rules.html?level='+level; }
 let state, revision = -1, busy = false, selected = 0, pairingUrl, timer;
 function notify(message) {
   notice.textContent = message;
@@ -37,7 +39,9 @@ async function request(path, options = {}) {
 function accept(data) {
   if (data.revision <= revision) return;
   revision = data.revision;
+  const newPhase = state?.phase !== data.state.phase;
   state = data.state;
+  if (board && newPhase) pane = state.phase === 'submit' ? 'teams' : 'activity';
   if (state.submitted[selected]) {
     const pending = state.submitted.indexOf(false);
     if (pending >= 0) selected = pending;
@@ -46,7 +50,7 @@ function accept(data) {
 }
 function setup() {
   status.textContent = '導師控制台';
-  app.innerHTML = '<section class="setup"><div><p class="eyebrow">P1–P6 小組策略遊戲</p><h1>限重 13<br>樣本隔離室</h1><p class="sub">三個平台，一個安全上限。小組秘密分配樣本，推算其他組的選擇。</p>'+rules('senior')+'</div><form class="panel" id="setup"><h2>開新一局</h2><label>年級版本<select name="level"><option value="junior">P1–3 初階版</option><option value="senior" selected>P4–6 高階版</option></select></label><p class="hint" id="level-tip"></p><label>小組數<select name="count"><option>2</option><option selected>3</option><option>4</option></select></label><label>回合數<select name="total"><option value="7">7 回合</option><option value="14">14 回合</option></select></label><div id="names"></div><button class="primary">建立遊戲</button></form></section>';
+  app.innerHTML = '<section class="setup"><div><p class="eyebrow">P1–P6 小組策略遊戲</p><h1>限重 13<br>樣本隔離室</h1><p class="sub">三個平台，一個安全上限。小組秘密分配樣本，推算其他組的選擇。</p></div><form class="panel" id="setup"><h2>開新一局</h2><label>年級版本<select name="level"><option value="junior">P1–3 初階版</option><option value="senior" selected>P4–6 高階版</option></select></label><p class="hint" id="level-tip"></p><label>小組數<select name="count"><option>2</option><option selected>3</option><option>4</option></select></label><label>回合數<select name="total"><option value="7">7 回合</option><option value="14">14 回合</option></select></label><div id="names"></div><button class="primary">建立遊戲</button></form></section>';
   const form = document.querySelector('#setup');
   const names = document.querySelector('#names');
   const updateNames = () => {
@@ -60,7 +64,7 @@ function setup() {
     if (junior) total.value = '7';
     total.querySelector('[value="14"]').disabled = junior;
     document.querySelector('#level-tip').textContent = levelTips[level];
-    document.querySelector('.setup .rules').outerHTML = rules(level);
+    updateGuide(level);
   };
   updateNames();
   updateLevel();
@@ -92,13 +96,15 @@ function platforms() {
   }).join('')+'</section>';
 }
 function teams() {
-  return '<section class="teams" aria-label="小組">'+state.teams.map((t,i)=>{
+  const entries = state.teams.map((t,i)=>({t,i}));
+  const visible = board ? entries : entries.slice(teamPage*2,teamPage*2+2);
+  return '<section class="teams" aria-label="小組">'+visible.map(({t,i})=>{
     const c = state.choices[i];
     return '<article class="team'+(state.phase==='place'&&state.queue[0]===i?' active':'')+'"><h3>'+teamName(i)+'</h3><p class="penalty">'+t.points+' 罰分</p>'+
     (state.priority===i?'<span class="badge live">同重量優先</span>':'')+'<p>數字牌 '+(t.cards.join(' · ')||'—')+'</p><p>籌碼 '+Object.entries(t.chips).map(([c,n])=>colorNames[c]+' '+n).join('　')+'</p>'+
     (state.phase==='submit' ? '<p class="hint">'+(state.submitted[i]?'已提交':'待提交')+'</p>' : '')+
     (c?'<p>選擇 '+c.weight+' · '+colorNames[c.chip]+'</p>':'')+'</article>';
-  }).join('')+'</section>';
+  }).join('')+'</section>'+ (!board && state.teams.length>2?'<div class="row team-pager">'+button('team-prev','上一組',false,teamPage===0)+button('team-next','下一組',false,teamPage*2+2>=state.teams.length)+'</div>':'');
 }
 function eventLine(e) {
   if (e.type==='delay') return teamName(e.team)+' 延後放置';
@@ -109,7 +115,7 @@ function gameStatus() {
   const last = state.events.at(-1);
   return (state.rankings.length ? '<section class="panel"><h2>最終排名</h2><ul>'+state.rankings.map(r=>'<li>第 '+r.rank+' 名 · '+teamName(r.team)+' · '+state.teams[r.team].points+' 罰分</li>').join('')+'</ul></section>' : '')+
     (state.queue.length ? '<section class="panel"><h2>放置順序</h2><div class="queue">'+state.queue.map((i,j)=>'<span class="badge '+(j===0?'live':'')+'">'+(j+1)+' · '+teamName(i)+'</span>').join('')+'</div></section>' : '')+
-    (last ? '<section class="panel '+(last.overload?'alert':'')+'"><h2>最新動態</h2><p>'+eventLine(last)+'</p>'+(state.events.length>1?'<details><summary>本輪紀錄</summary><ul>'+state.events.map(e=>'<li>'+eventLine(e)+'</li>').join('')+'</ul></details>':'')+'</section>':'');
+    (last && state.phase!=='finished' ? '<section class="panel '+(last.overload?'alert':'')+'"><h2>最新動態</h2><p>'+eventLine(last)+'</p></section>':'');
 }
 function submission() {
   const team = state.teams[selected], choice = state.choices[selected];
@@ -132,13 +138,22 @@ function controls() {
   }
   if (state.phase==='summary') content=button('next','下一回合',true);
   return '<div class="controls"><section class="panel"><h2>導師操作</h2>'+content+
-    '<div class="actions">'+button('undo','撤銷上一步',false,state.phase==='revealed')+button('restart','開新一局')+'</div></section>'+
-    '<section class="panel"><h2>E-board 投影</h2><p class="hint">在獨立頁面查看二維碼、展示網址及開啟投影。</p><a class="as-button primary" href="'+escape(pairingUrl)+'" target="_blank" rel="noopener">開啟投影設定</a></section></div>';
+    '<div class="actions">'+button('undo','撤銷上一步',false,state.phase==='revealed')+button('restart','開新一局')+'</div></section></div>';
 }
 function render() {
-  app.innerHTML='<section class="hero"><div><p class="eyebrow">'+(board?'課室 E-board':'導師控制台')+' · '+levels[state.level]+'</p><h1>'+phases[state.phase]+'</h1><p class="sub">'+phaseHelp[state.phase]+'</p></div><span class="counter">第 '+state.round+' / '+state.total+' 回合</span></section>'+
-    platforms()+teams()+(board?'':controls())+gameStatus()+rules(state.level)+
-    (!board&&state.history.length?'<details class="rules"><summary>已完成回合</summary>'+state.history.map(r=>'<details><summary>第 '+r.round+' 回合</summary><ul>'+r.events.map(e=>'<li>'+eventLine(e)+'</li>').join('')+'</ul></details>').join('')+'</details>':'');
+  updateGuide(state.level);
+  const tabs = [...(board ? [] : [['control','導師操作']]),['teams','小組資源'],['activity','放置及結算'],...(board ? [] : [['pair','投影設定']])];
+  const tabButtons = tabs.map(([id,label])=>'<button type="button" data-action="pane:'+id+'" aria-pressed="'+(pane===id)+'">'+label+'</button>').join('');
+  let content = pane==='control'?controls():pane==='teams'?teams():pane==='activity'?gameStatus():
+    '<section class="panel"><h2>E-board 投影</h2><p class="hint">在新視窗查看本局二維碼及白板網址。</p><a class="as-button primary" href="'+escape(pairingUrl)+'" target="_blank" rel="noopener">開啟投影設定</a></section>';
+  if (pane==='activity' && !content) content='<p class="hint">揭曉後會顯示放置次序及結算。</p>';
+  if (!board && pane==='activity' && state.history.length) {
+    const round = state.history[Math.min(historyRound,state.history.length-1)];
+    const lastPlacement = round.events.filter(event=>event.type==='place').at(-1);
+    if (lastPlacement) content += '<div class="row history-nav">'+button('history-prev','較早回合',false,historyRound===0)+'<span>第 '+round.round+' 回合最後一次放置：'+eventLine(lastPlacement)+'</span>'+button('history-next','較後回合',false,historyRound>=state.history.length-1)+'</div>';
+  }
+  app.innerHTML='<section class="hero"><div><p class="eyebrow">'+(board?'課室 E-board':'導師控制台')+' · '+levels[state.level]+'</p><h1>'+phases[state.phase]+'</h1><p class="sub phase-help">'+phaseHelp[state.phase]+'</p></div><span class="counter">第 '+state.round+' / '+state.total+' 回合</span></section>'+
+    platforms()+'<nav class="pane-nav" aria-label="遊戲畫面">'+tabButtons+'</nav><div class="pane">'+content+'</div>';
   const entry = document.querySelector('#entry');
   if (entry) {
     entry.querySelector('#team').onchange = e => {selected=+e.target.value;render();};
@@ -151,12 +166,15 @@ app.addEventListener('click',e=>{
   if (action==='restart') {
     if (busy || !confirm('離開目前遊戲並返回開局設定？')) return;
     if (hosted) disconnectPeer();
-    id=null;key=null;state=null;selected=0;
+    id=null;key=null;state=null;selected=0;pane='control';teamPage=0;historyRound=0;
     try { localStorage.removeItem(saveKey); } catch {}
     setup();
     return;
   }
   const [type,color]=action.split(':');
+  if (type==='pane') {pane=color; render();return;}
+  if (type==='team-prev' || type==='team-next') {teamPage+=type==='team-next'?1:-1;render();return;}
+  if (type==='history-prev' || type==='history-next') {historyRound+=type==='history-next'?1:-1;render();return;}
   send({type,color,team:selected});
 });
 async function send(action) {
@@ -190,7 +208,7 @@ async function poll() {
   }
   setTimeout(poll,750);
 }
-if (board && !id) app.innerHTML='<section class="panel"><h1>等候連線</h1><p>請從導師畫面開啟本局的展示連結。</p></section>'+rules('junior');
+if (board && !id) app.innerHTML='<section class="panel"><h1>等候連線</h1><p>請從導師畫面開啟本局的展示連結。</p></section>';
 if (!board && !id) setup();
 if (!board && id) setPairing();
 if (hosted && /^[a-f0-9]{16}$/.test(id ?? '')) connectPeer(id,board);
