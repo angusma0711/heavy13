@@ -1,4 +1,4 @@
-import { act, newGame, view, requireRule } from './game.mjs';
+import { act, newGame, view, requireRule } from './game.mjs?v=4';
 
 const prefix = 'sample-lab-host-';
 const clientUrl = 'https://cdn.jsdelivr.net/npm/peerjs@1.5.5/dist/peerjs.min.js';

@@ -1,4 +1,4 @@
-import { connectPeer, disconnectPeer, peerRequest, peerStatus } from './peer.js';
+import { connectPeer, disconnectPeer, peerRequest, peerStatus } from './peer.js?v=4';
 
 const app = document.querySelector('#app');
 const status = document.querySelector('#connection');
@@ -36,9 +36,19 @@ async function request(path, options = {}) {
   if (!response.ok) throw new Error(data.error);
   return data;
 }
+function newPlacement(previous, next) {
+  if (!previous || next.serial <= previous.serial) return null;
+  const event = next.events.findLast(item => item.type === 'place');
+  if (!event) return null;
+  return {
+    ...event,
+    removed: event.removed ?? (event.overload && next.serial === previous.serial + 1 ? previous.platforms[event.color] : [])
+  };
+}
 function accept(data) {
   if (data.revision <= revision) return;
   revision = data.revision;
+  const placement = board ? newPlacement(state, data.state) : null;
   const newPhase = state?.phase !== data.state.phase;
   state = data.state;
   if (board && newPhase) pane = state.phase === 'submit' ? 'teams' : 'activity';
@@ -46,7 +56,7 @@ function accept(data) {
     const pending = state.submitted.indexOf(false);
     if (pending >= 0) selected = pending;
   }
-  render();
+  render(placement);
 }
 function setup() {
   status.textContent = '導師控制台';
@@ -89,10 +99,20 @@ function setup() {
 const teamName = i => escape(state.teams[i].name);
 const button = (action,label,primary=false,disabled=false) =>
   '<button type="button" data-action="'+action+'" class="'+(primary?'primary':'')+'" '+(disabled?'disabled':'')+'>'+label+'</button>';
-function platforms() {
+const pebble = (weight, extra = '') => '<span class="pebble '+extra+'">'+weight+'</span>';
+function tray(stones, placement) {
+  const removed = placement?.removed ?? [];
+  const pebbles = stones.map((weight, index) => pebble(weight, placement && index === stones.length - 1 ? 'pebble-in' : '')).join('');
+  return '<div class="tray"><img class="tray-image" src="./lab-tray.png" alt="" draggable="false">'+
+    '<div class="tray-floor '+(stones.length>8?'crowded':'')+'" aria-label="石頭重量">'+(pebbles || '<span class="tray-empty">空盤</span>')+'</div>'+
+    (removed.length ? '<div class="tray-floor removed '+(removed.length>8?'crowded':'')+'" aria-hidden="true">'+removed.map(weight=>pebble(weight)).join('')+'</div>' : '')+'</div>';
+}
+function platforms(placement) {
   return '<section class="platforms" aria-label="平台">'+Object.entries(state.platforms).map(([color,stones])=>{
     const total = stones.reduce((a,b)=>a+b,0);
-    return '<article class="platform '+color+'"><h2>'+colorNames[color]+'平台</h2><div class="weight">'+total+' <small>/ 13</small></div><div class="meter"><span style="width:'+(total/13*100)+'%"></span></div><div class="stones" aria-label="樣本重量">'+(stones.length?stones.map(n=>'<span class="stone">'+n+'</span>').join(''):'<span class="hint">空置</span>')+'</div></article>';
+    const incoming = placement?.color===color ? placement : null;
+    return '<article class="platform '+color+(incoming?.overload?' tray-overload':'')+'"><div class="platform-heading"><h2>'+colorNames[color]+'平台</h2><div class="weight">'+total+' <small>/ 13</small></div></div>'+
+      (board ? tray(stones,incoming) : '<div class="meter"><span style="width:'+(total/13*100)+'%"></span></div><div class="stones" aria-label="石頭重量">'+(stones.length?stones.map(n=>'<span class="stone">'+n+'</span>').join(''):'<span class="hint">空置</span>')+'</div>')+'</article>';
   }).join('')+'</section>';
 }
 function teams() {
@@ -140,7 +160,7 @@ function controls() {
   return '<div class="controls"><section class="panel"><h2>導師操作</h2>'+content+
     '<div class="actions">'+button('undo','撤銷上一步',false,state.phase==='revealed')+button('restart','開新一局')+'</div></section></div>';
 }
-function render() {
+function render(placement = null) {
   updateGuide(state.level);
   const tabs = [...(board ? [] : [['control','導師操作']]),['teams','小組資源'],['activity','放置及結算'],...(board ? [] : [['pair','投影設定']])];
   const tabButtons = tabs.map(([id,label])=>'<button type="button" data-action="pane:'+id+'" aria-pressed="'+(pane===id)+'">'+label+'</button>').join('');
@@ -153,7 +173,7 @@ function render() {
     if (lastPlacement) content += '<div class="row history-nav">'+button('history-prev','較早回合',false,historyRound===0)+'<span>第 '+round.round+' 回合最後一次放置：'+eventLine(lastPlacement)+'</span>'+button('history-next','較後回合',false,historyRound>=state.history.length-1)+'</div>';
   }
   app.innerHTML='<section class="hero"><div><p class="eyebrow">'+(board?'課室 E-board':'導師控制台')+' · '+levels[state.level]+'</p><h1>'+phases[state.phase]+'</h1><p class="sub phase-help">'+phaseHelp[state.phase]+'</p></div><span class="counter">第 '+state.round+' / '+state.total+' 回合</span></section>'+
-    platforms()+'<nav class="pane-nav" aria-label="遊戲畫面">'+tabButtons+'</nav><div class="pane">'+content+'</div>';
+    platforms(placement)+'<nav class="pane-nav" aria-label="遊戲畫面">'+tabButtons+'</nav><div class="pane">'+content+'</div>';
   const entry = document.querySelector('#entry');
   if (entry) {
     entry.querySelector('#team').onchange = e => {selected=+e.target.value;render();};

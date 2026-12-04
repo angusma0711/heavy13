@@ -93,6 +93,7 @@ export function act(game, action) {
       g.lastHit = current;
     }
     g.events.push({type: 'place', team: current, color: target, weight: c.weight, attempt, penalty, overload,
+      removed: overload ? previous : [],
       result: g.platforms[target].reduce((sum, w) => sum + w, 0)});
     g.queue.shift();
     if (!g.queue.length) {
